@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { uniqueNumber } from '../common/unique-number';
 import { TenantPrismaService } from '../tenant/tenant-prisma.service';
 import { CreateClinicalExamDto } from './dto/create-clinical-exam.dto';
 
@@ -12,7 +13,7 @@ export class ClinicalExamsService {
   constructor(private tenantPrisma: TenantPrismaService) {}
 
   private generateNumber() {
-    return `EXM-${Date.now()}`;
+    return uniqueNumber('EXM');
   }
 
   async findAll(patientId?: string) {

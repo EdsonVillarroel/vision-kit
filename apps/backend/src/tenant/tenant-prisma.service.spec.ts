@@ -191,4 +191,82 @@ describe('TenantPrismaService — aislamiento multi-tenant', () => {
       expect(args.where).toEqual({ tenantId: TENANT });
     }
   });
+  // ── Escrituras ANIDADAS: sin esto, sale_items/payments heredaban el DEFAULT de tenant_id
+  //    (tenant de Visión 20/20) aunque la venta fuera de otra óptica ─────────────────────
+  describe('escrituras anidadas', () => {
+    it('sale.create inyecta tenantId en items y payments anidados', async () => {
+      const args = await runWithTenant('sale', 'create', {
+        data: {
+          saleNumber: 'VTA-1',
+          items: { create: [{ productId: 'p1', quantity: 1 }, { productId: 'p2', quantity: 2 }] },
+          payments: { create: { method: 'cash', amount: 10 } },
+        },
+      });
+      const data = args.data as any;
+      expect(data.tenantId).toBe(TENANT);
+      expect(data.items.create.map((i: any) => i.tenantId)).toEqual([TENANT, TENANT]);
+      expect(data.payments.create.tenantId).toBe(TENANT);
+    });
+
+    it('no agrega tenantId a modelos hijos sin esa columna (ProductSupplier)', async () => {
+      const args = await runWithTenant('product', 'create', {
+        data: { name: 'Montura', supplier: { create: { name: 'Proveedor' } } },
+      });
+      const data = args.data as any;
+      expect(data.tenantId).toBe(TENANT);
+      expect(data.supplier.create).toEqual({ name: 'Proveedor' });
+    });
+
+    it('no pisa un tenantId explícito en el hijo', async () => {
+      const args = await runWithTenant('sale', 'create', {
+        data: { items: { create: [{ productId: 'p1', tenantId: 'explicito' }] } },
+      });
+      expect((args.data as any).items.create[0].tenantId).toBe('explicito');
+    });
+
+    it('cubre createMany, connectOrCreate y upsert anidados', async () => {
+      const args = await runWithTenant('sale', 'create', {
+        data: {
+          items: { createMany: { data: [{ productId: 'p1' }] } },
+          payments: {
+            connectOrCreate: [{ where: { id: 'x' }, create: { amount: 1 } }],
+          },
+        },
+      });
+      const data = args.data as any;
+      expect(data.items.createMany.data[0].tenantId).toBe(TENANT);
+      expect(data.payments.connectOrCreate[0].create.tenantId).toBe(TENANT);
+    });
+
+    it('update: no reasigna el dueño pero sí inyecta en creaciones anidadas', async () => {
+      const args = await runWithTenant('sale', 'update', {
+        where: { id: 's1' },
+        data: {
+          notes: 'x',
+          payments: { create: [{ amount: 5 }], upsert: [{ where: { id: 'y' }, create: { amount: 1 }, update: { amount: 2 } }] },
+        },
+      });
+      const data = args.data as any;
+      expect(data.tenantId).toBeUndefined();
+      expect(data.payments.create[0].tenantId).toBe(TENANT);
+      expect(data.payments.upsert[0].create.tenantId).toBe(TENANT);
+      expect(data.payments.upsert[0].update).toEqual({ amount: 2 });
+    });
+
+    it('upsert de primer nivel: create anidado recibe tenantId, update no cambia el dueño', async () => {
+      const args = await runWithTenant('sale', 'upsert', {
+        where: { id: 's1' },
+        create: { items: { create: [{ productId: 'p1' }] } },
+        update: { notes: 'y' },
+      });
+      expect((args.create as any).items.create[0].tenantId).toBe(TENANT);
+      expect(args.update).toEqual({ notes: 'y' });
+    });
+
+    it('sin tenant en CLS no toca nada (rutas platform/public)', async () => {
+      const original = { data: { items: { create: [{ productId: 'p1' }] } } };
+      const args = await runWithTenant('sale', 'create', original, null);
+      expect((args.data as any).items.create[0].tenantId).toBeUndefined();
+    });
+  });
 });

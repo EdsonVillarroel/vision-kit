@@ -1,15 +1,24 @@
-import { Injectable, InternalServerErrorException } from '@nestjs/common';
+import { Injectable, InternalServerErrorException, ServiceUnavailableException } from '@nestjs/common';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 
 @Injectable()
 export class StorageService {
-  private supabase: SupabaseClient;
+  private client?: SupabaseClient;
 
-  constructor() {
-    this.supabase = createClient(
-      process.env.SUPABASE_URL!,
-      process.env.SUPABASE_SERVICE_ROLE_KEY!,
-    );
+  /**
+   * El cliente se crea en el primer uso: si faltan SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY
+   * (CI, E2E, dev sin Storage) el backend arranca igual y solo fallan las subidas con 503.
+   */
+  private get supabase(): SupabaseClient {
+    if (!this.client) {
+      const url = process.env.SUPABASE_URL;
+      const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+      if (!url || !key) {
+        throw new ServiceUnavailableException('Almacenamiento de imágenes no configurado');
+      }
+      this.client = createClient(url, key);
+    }
+    return this.client;
   }
 
   /**

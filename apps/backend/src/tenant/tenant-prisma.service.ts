@@ -2,6 +2,7 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { ClsService } from 'nestjs-cls';
 import { PrismaService } from '../prisma/prisma.service';
 import { TENANT_ID_KEY, TENANT_SCOPED_MODELS } from './tenant.constants';
+import { forCreate, forUpdate } from './tenant-nested-writes';
 
 /**
  * TenantPrismaService — cliente Prisma tenant-aware.
@@ -75,7 +76,8 @@ export class TenantPrismaService implements OnModuleInit {
 
             // ── Creación ───────────────────────────────────────────────────
             else if (operation === 'create') {
-              args = { ...args, data: { ...args.data, tenantId } };
+              // forCreate también inyecta tenantId en las escrituras anidadas (items, payments…)
+              args = { ...args, data: forCreate(model, { ...args.data, tenantId }, tenantId) };
             } else if (operation === 'createMany') {
               const data = Array.isArray(args.data)
                 ? args.data.map((d: Record<string, unknown>) => ({
@@ -94,6 +96,10 @@ export class TenantPrismaService implements OnModuleInit {
               operation === 'deleteMany'
             ) {
               args = { ...args, where: { ...args.where, tenantId } };
+              if (operation === 'update' && args.data) {
+                // update no reasigna el dueño, pero sí puede crear filas anidadas
+                args = { ...args, data: forUpdate(model, args.data, tenantId) };
+              }
             }
 
             // ── Upsert ─────────────────────────────────────────────────────
@@ -101,8 +107,9 @@ export class TenantPrismaService implements OnModuleInit {
               args = {
                 ...args,
                 where: { ...args.where, tenantId },
-                create: { ...args.create, tenantId },
-                // update: no tocar — ya existe el registro
+                create: forCreate(model, { ...args.create, tenantId }, tenantId),
+                // update: no reasigna el dueño (ya existe), solo cubre creaciones anidadas
+                update: forUpdate(model, args.update, tenantId),
               };
             }
 

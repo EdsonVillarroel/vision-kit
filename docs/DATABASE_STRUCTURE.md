@@ -223,6 +223,7 @@ npx prisma studio                     # GUI para explorar datos
 | `016_bolivianize_clinic_defaults` | Cambia defaults de `clinic_settings`: `tax_rate` 0.16→0.13 (IVA Bolivia), `currency` MXN→BOB. No toca filas existentes |
 | `017_add_commission_rate_to_profiles` | Agrega `commission_rate` a `profiles` para comisiones por usuario |
 | `019_lens_options_category` | `product_category`: agrega `lens-options` para los lentes y materiales que se cobran en la venta. `ALTER TYPE ... ADD VALUE` no se puede revertir |
+| `020_tenant_id_no_default` | Repara `sale_items`/`payments` cuyo `tenant_id` tomó el DEFAULT de la 013 (heredan el de su venta) y elimina **todos** los DEFAULT de `tenant_id`: una fila sin tenant explícito falla con NOT NULL. Idempotente |
 | `018_relax_measurement_required` | `clinical_exams`: `pd_right`, `pd_left`, `frame_height`, `frame_right`, `frame_left` pasan a NULL permitido. La medida óptica (visión de lejos) sigue obligatoria; DP y armazón quedan opcionales |
 
 ---

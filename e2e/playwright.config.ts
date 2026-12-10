@@ -40,6 +40,8 @@ export default defineConfig({
         JWT_PLATFORM_SECRET: 'e2e-platform-secret',
         CORS_ORIGINS: `http://localhost:${WEB_PORT}`,
         NODE_ENV: 'test',
+        // Igual que en el CI: sin leer apps/backend/.env (secretos reales)
+        IGNORE_ENV_FILE: '1',
         LOG_LEVEL: 'warn',
         // Los tests hacen muchos logins seguidos desde la misma IP
         LOGIN_THROTTLE_PER_MIN: '1000',

@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { uniqueNumber } from '../common/unique-number';
 import { TenantPrismaService } from '../tenant/tenant-prisma.service';
 import { CreateAppointmentDto } from './dto/create-appointment.dto';
 import { UpdateAppointmentDto } from './dto/update-appointment.dto';
@@ -13,7 +14,7 @@ export class AppointmentsService {
   constructor(private tenantPrisma: TenantPrismaService) {}
 
   private generateNumber() {
-    return `APT-${Date.now()}`;
+    return uniqueNumber('APT');
   }
 
   private calcEndTime(time: string, duration: number): string {

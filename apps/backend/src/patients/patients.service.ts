@@ -1,4 +1,5 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
+import { uniqueNumber } from '../common/unique-number';
 import { TenantPrismaService } from '../tenant/tenant-prisma.service';
 import { CreatePatientDto } from './dto/create-patient.dto';
 import { UpdatePatientDto } from './dto/update-patient.dto';
@@ -48,7 +49,7 @@ export class PatientsService {
       data: {
         ...data,
         // identification_id es unico; si no se envia se autogenera
-        identificationId: data.identificationId?.trim() || `SIN-ID-${Date.now()}`,
+        identificationId: data.identificationId?.trim() || uniqueNumber('SIN-ID'),
         dateOfBirth: data.dateOfBirth ? new Date(data.dateOfBirth) : undefined,
         insurance: insurance ? { create: insurance } : undefined,
         emergencyContact: hasEmergencyContact

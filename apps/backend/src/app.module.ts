@@ -30,7 +30,8 @@ import { HealthModule } from './health/health.module';
 @Module({
   imports: [
     // ── Variables de entorno (.env) ───────────────────────────────────────
-    ConfigModule.forRoot({ isGlobal: true }),
+    // IGNORE_ENV_FILE=1 (E2E): usar solo las variables del proceso, nunca el .env local con secretos reales
+    ConfigModule.forRoot({ isGlobal: true, ignoreEnvFile: process.env.IGNORE_ENV_FILE === '1' }),
     // ── Logger estructurado (Pino) ────────────────────────────────────────
     // - JSON en producción (consumible por Datadog/Loki/CloudWatch)
     // - Pretty con colores en desarrollo

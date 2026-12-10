@@ -211,19 +211,19 @@ Cada módulo en `apps/backend/src/<modulo>/` tiene:
 
 **Total endpoints:** 70 (44 tenant + 1 subscriptions + 1 sales/metrics + 3 commissions + 4 public + 3 platform-auth + 13 platform-management + 1 health) — ver `docs/API_ENDPOINTS.md`
 
-**Tests:** Jest. 55 tests críticos en `apps/backend/src/**/*.spec.ts`:
+**Tests:** Jest. 68 tests críticos en `apps/backend/src/**/*.spec.ts`:
 - `auth.service.spec.ts` — login OK, password incorrecto, usuario inexistente/inactivo, garantiza que `passwordHash` NUNCA se filtra en respuestas.
 - `subscription.guard.spec.ts` — pasa sin tenantId (rutas public/platform), suspended → 402, cache 5 min funciona.
 - `plan-quota.guard.spec.ts` — sin decorator → pasa, sin sub → 402, dentro de límite → pasa, exceso → 402 con body `PlanQuotaExceeded`, UNLIMITED (-1) → pasa, `sales_per_month` lee `features.max_sales_per_month`.
 - `roles.guard.spec.ts` — rol listado pasa, no listado → bloquea, `super_admin` siempre pasa, sin usuario → bloquea.
 - `users.service.spec.ts` — `resetPassword`: admin restablece a un óptico sin la actual (hash válido), 403 en la propia cuenta y de admin → super_admin, 404 fuera del tenant.
-- `sales.service.spec.ts` — los lentes y materiales se cobran pero no mueven stock al vender ni al cancelar; el total aplica descuento por línea, descuento global e IVA.
-- `tenant-prisma.service.spec.ts` — el más crítico para aislamiento: verifica que el query extension inyecta `tenantId` en `where` (find/update/delete/count/aggregate/groupBy), en `data` (create/createMany), en `where + create` (upsert pero NO en update); NO inyecta en `findUnique` (rompería unique constraints), en modelos no scoped (`Tenant`, `SubscriptionPlan`), ni en rutas sin tenantId en CLS. Cubre los 16 modelos en `TENANT_SCOPED_MODELS`. Cobertura del archivo: 100% líneas, 95% branches.
+- `sales.service.spec.ts` — todo en una transacción; stock con `increment` atómico y líneas repetidas sumadas; nunca negativo; lentes y materiales sin stock; total con descuentos e IVA; cancelación condicional (`updateMany` con estado previo) → 409 si otra petición ya la cambió, sin doble reposición.
+- `tenant-prisma.service.spec.ts` — el más crítico para aislamiento: verifica que el query extension inyecta `tenantId` en `where` (find/update/delete/count/aggregate/groupBy), en `data` (create/createMany), en `where + create` (upsert pero NO en update); NO inyecta en `findUnique` (rompería unique constraints), en modelos no scoped (`Tenant`, `SubscriptionPlan`), ni en rutas sin tenantId en CLS. Cubre los 16 modelos en `TENANT_SCOPED_MODELS` y las **escrituras anidadas** (`items: { create }`, `createMany`, `connectOrCreate`, `upsert`, `update` anidado) vía `tenant-nested-writes.ts`. Cobertura del archivo: 100% líneas, 95% branches.
 - Comando: `npm test --workspace=apps/backend` o `cd apps/backend && npx jest`. Coverage: `npm test -- --coverage`.
 
 **Tests frontend (Vitest + Testing Library):** `*.test.ts(x)` junto al código, `npm test --workspace=apps/frontend`. Cubren `calculateSaleTotals` (`features/sales/utils/saleTotals.ts` — debe dar lo mismo que `SalesService.create`), normalización de `taxRate` en `settingsService`, payload de `salesService.create` y `ResetPasswordModal`.
 
-**E2E (Playwright, workspace `e2e/`):** `playwright.config.ts` levanta `apps/backend/dist/main.js` (:3055) y Vite (:5180). `scripts/prepare-db.sh` hace `prisma db push --force-reset` + `bootstrap.sql` (tenant + defaults de `tenant_id` que en Supabase vienen de las migraciones) + seeds + `after-seed.sql` (suscripción activa, `gerente@` como super_admin). Se niega a correr contra URLs de Supabase. Specs: login, venta con lentes y materiales (total en pantalla = guardado, stock), restablecer contraseña.
+**E2E (Playwright, workspace `e2e/`):** `playwright.config.ts` levanta `apps/backend/dist/main.js` (:3055) y Vite (:5180). `scripts/prepare-db.sh` hace `prisma db push --force-reset` + `bootstrap.sql` (tenant + defaults de `tenant_id` que en Supabase vienen de las migraciones) + seeds + `after-seed.sql` (suscripción activa, `gerente@` como super_admin). Se niega a correr contra URLs de Supabase. Tras el seed **no queda ningún DEFAULT en `tenant_id`** (`after-seed.sql` falla si aparece): una escritura sin tenant revienta el test. `IGNORE_ENV_FILE=1` → el backend no lee `apps/backend/.env` (igual que el CI). Specs: login, alta de cliente, venta con lentes y materiales (total en pantalla = guardado, stock), ventas concurrentes y doble cancelación, restablecer contraseña. Gotcha local: si `playwright install` se cuelga, `E2E_CHROMIUM_PATH=/usr/bin/brave`.
 
 **CI/CD:** `.github/workflows/ci.yml` — en cada PR/push a `main`:
 - Job `validate` (matrix: backend, frontend, admin, landing): `npm ci` + `prisma generate` (solo backend) + `lint` + `test` (backend y frontend) + `build` por app en paralelo. `fail-fast: false` para diagnóstico completo.
@@ -311,7 +311,11 @@ Cada módulo en `apps/backend/src/<modulo>/` tiene:
 - **Nunca** exponer el campo `passwordHash` en respuestas — usar `select` en Prisma
 - **Rutas protegidas:** `JwtAuthGuard` en el controller, `RolesGuard` solo cuando se necesita rol específico. No hace falta listar `super_admin` en `@Roles` (pasa siempre)
 - **Migraciones antes del merge:** Render despliega el backend al mergear a `main`; si el PR trae archivos en `supabase/migrations/`, aplicarlos en Supabase ANTES de mergear (checklist en `.github/pull_request_template.md`). Si no, producción responde 500
-- **Stock:** al ajustar stock, recalcular automáticamente el `status` del producto
+- **Stock:** al ajustar stock, recalcular automáticamente el `status` del producto. Nunca leer-calcular-escribir: usar `increment`/`decrement` dentro de una transacción (ver `SalesService.moveStock`)
+- **Transacciones:** operaciones que tocan varias tablas (venta + stock + paciente) van en `tenantPrisma.client.$transaction(async (tx) => …)`; el tenant scoping sigue aplicando dentro de `tx`
+- **`tenant_id` sin DEFAULT (migración 020):** toda fila nueva lo recibe del extension de `TenantPrismaService`, incluidas las escrituras anidadas (`tenant-nested-writes.ts`, que usa el DMMF de Prisma). Fuera de una request (seed, scripts) inyectarlo explícitamente — el seed reutiliza `forCreate`
+- **Números legibles (`VTA-`, `APT-`, `EXM-`, `SIN-ID-`):** usar `uniqueNumber(prefix)` de `common/unique-number.ts` (timestamp + sufijo aleatorio); solo `Date.now()` choca en el mismo milisegundo → 409
+- **Storage opcional:** `StorageService` crea el cliente de Supabase en el primer uso; sin `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY` el backend arranca y solo las subidas responden 503
 - **Configs de herramientas = código ejecutable:** cambios en `.claude/`, `.vscode/`, `.cursor/`, `.gemini/`, `.github/` o en scripts de `package.json` se revisan como código. Nunca hooks `SessionStart`, tareas `runOn: folderOpen` ni scripts que ejecuten archivos del repo automáticamente (vector del malware de `a2a8cb7`, ver `DECISIONS.md`)
 - **Lentes y materiales (`lens_options`):** usar `LENS_OPTIONS_CATEGORY` de `inventory/inventory.constants.ts`. Toda consulta nueva de productos que represente inventario físico debe excluir esta categoría (ya excluida en `GET /inventory` sin filtro, catálogo público, cuotas y uso del plan; las ventas no mueven su stock)
 

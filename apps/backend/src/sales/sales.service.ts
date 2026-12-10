@@ -1,5 +1,6 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { SaleStatus } from '@prisma/client';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { uniqueNumber } from '../common/unique-number';
+import { Prisma, Product, SaleStatus } from '@prisma/client';
 import { TenantPrismaService } from '../tenant/tenant-prisma.service';
 import { CreateSaleDto } from './dto/create-sale.dto';
 import { SalesMetricsQueryDto } from './dto/sales-metrics-query.dto';
@@ -12,12 +13,18 @@ const SALE_INCLUDE = {
   payments: true,
 };
 
+// Las ventas tocan varias tablas; margen amplio para la latencia al pooler de Supabase
+const TX_OPTIONS = { maxWait: 10_000, timeout: 20_000 };
+
+const stockStatus = (stock: number, minStock: number) =>
+  stock === 0 ? 'out_of_stock' : stock <= minStock ? 'low_stock' : 'in_stock';
+
 @Injectable()
 export class SalesService {
   constructor(private tenantPrisma: TenantPrismaService) {}
 
   private generateNumber() {
-    return `VTA-${Date.now()}`;
+    return uniqueNumber('VTA');
   }
 
   async findAll(status?: SaleStatus, patientId?: string, from?: string, to?: string) {
@@ -44,165 +51,182 @@ export class SalesService {
     return sale;
   }
 
+  /**
+   * Crea la venta, descuenta stock y actualiza al paciente en UNA transacción:
+   * si algo falla no queda una venta sin descuento de stock (ni al revés).
+   * El stock se descuenta con `decrement` (UPDATE atómico que bloquea la fila hasta el commit):
+   * dos ventas simultáneas del mismo producto ya no se pisan.
+   */
   async create(dto: CreateSaleDto, soldById: string) {
-    const products = await Promise.all(
-      dto.items.map((item) =>
-        this.tenantPrisma.client.product.findFirst({ where: { id: item.productId } }),
-      ),
-    );
+    return this.tenantPrisma.client.$transaction(async (tx) => {
+      const products: Product[] = [];
+      for (const item of dto.items) {
+        const product = await tx.product.findFirst({ where: { id: item.productId } });
+        if (!product) throw new NotFoundException(`Producto ${item.productId} no encontrado`);
+        products.push(product);
+      }
 
-    const saleItems = dto.items.map((item, i) => {
-      const product = products[i];
-      if (!product) throw new NotFoundException(`Producto ${item.productId} no encontrado`);
-      const subtotal = item.unitPrice * item.quantity;
-      const discountAmt = subtotal * ((item.discount ?? 0) / 100);
-      return {
-        productId: item.productId,
-        productName: product.name,
-        productSku: product.sku,
-        quantity: item.quantity,
-        unitPrice: item.unitPrice,
-        discount: item.discount ?? 0,
-        subtotal,
-        total: subtotal - discountAmt,
-      };
-    });
+      const saleItems = dto.items.map((item, i) => {
+        const product = products[i];
+        const subtotal = item.unitPrice * item.quantity;
+        const discountAmt = subtotal * ((item.discount ?? 0) / 100);
+        return {
+          productId: item.productId,
+          productName: product.name,
+          productSku: product.sku,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          discount: item.discount ?? 0,
+          subtotal,
+          total: subtotal - discountAmt,
+        };
+      });
 
-    const subtotal = saleItems.reduce((s, i) => s + i.subtotal, 0);
-    const itemsTotal = saleItems.reduce((s, i) => s + i.total, 0);
-    const discountAmt = subtotal * ((dto.discount ?? 0) / 100);
-    const taxableBase = itemsTotal - discountAmt;
-    const total = taxableBase + taxableBase * dto.tax;
+      const subtotal = saleItems.reduce((s, i) => s + i.subtotal, 0);
+      const itemsTotal = saleItems.reduce((s, i) => s + i.total, 0);
+      const discountAmt = subtotal * ((dto.discount ?? 0) / 100);
+      const taxableBase = itemsTotal - discountAmt;
+      const total = taxableBase + taxableBase * dto.tax;
 
-    const sale = await this.tenantPrisma.client.sale.create({
-      data: {
-        saleNumber: this.generateNumber(),
-        patientId: dto.patientId,
-        soldById,
-        medicalRecordId: dto.medicalRecordId,
-        date: new Date(dto.date),
-        subtotal,
-        discount: dto.discount ?? 0,
-        tax: taxableBase * dto.tax,
-        total,
-        paymentMethod: dto.paymentMethod,
-        prescriptionRequired: dto.prescriptionRequired ?? false,
-        notes: dto.notes,
-        warrantyExpiryDate: dto.warrantyExpiryDate ? new Date(dto.warrantyExpiryDate) : null,
-        warrantyTerms: dto.warrantyTerms,
-        items: { create: saleItems },
-        payments: dto.payments ? { create: dto.payments } : undefined,
-      },
-      include: SALE_INCLUDE,
-    });
+      const sale = await tx.sale.create({
+        data: {
+          saleNumber: this.generateNumber(),
+          patientId: dto.patientId,
+          soldById,
+          medicalRecordId: dto.medicalRecordId,
+          date: new Date(dto.date),
+          subtotal,
+          discount: dto.discount ?? 0,
+          tax: taxableBase * dto.tax,
+          total,
+          paymentMethod: dto.paymentMethod,
+          prescriptionRequired: dto.prescriptionRequired ?? false,
+          notes: dto.notes,
+          warrantyExpiryDate: dto.warrantyExpiryDate ? new Date(dto.warrantyExpiryDate) : null,
+          warrantyTerms: dto.warrantyTerms,
+          items: { create: saleItems },
+          payments: dto.payments ? { create: dto.payments } : undefined,
+        },
+        include: SALE_INCLUDE,
+      });
 
-    // Descontar stock por cada ítem vendido (los lentes y materiales no tienen stock)
-    await Promise.all(
-      dto.items.map(async (item) => {
-        const product = await this.tenantPrisma.client.product.findFirst({ where: { id: item.productId } });
-        if (!product || product.category === LENS_OPTIONS_CATEGORY) return;
-        const newStock = Math.max(0, product.stock - item.quantity);
-        const status =
-          newStock === 0 ? 'out_of_stock'
-          : newStock <= product.minStock ? 'low_stock'
-          : 'in_stock';
-        await this.tenantPrisma.client.product.update({
-          where: { id: item.productId },
-          data: { stock: newStock, status },
+      // Descontar stock (los lentes y materiales no tienen stock). Se agrupa por producto
+      // por si el mismo producto viene en más de una línea.
+      for (const [productId, quantity] of this.quantitiesByProduct(dto.items, products)) {
+        await this.moveStock(tx, productId, -quantity, {
+          performedById: soldById,
+          type: 'out',
+          reason: 'Venta',
+          reference: sale.saleNumber,
         });
-        await this.tenantPrisma.client.stockMovement.create({
-          data: {
-            productId: item.productId,
-            performedById: soldById,
-            type: 'out',
-            quantity: item.quantity,
-            previousStock: product.stock,
-            newStock,
-            reason: 'Venta',
-            reference: sale.saleNumber,
-            date: new Date(),
-          },
-        });
-      }),
-    );
+      }
 
-    // Actualizar visitCount y totalSpent del paciente
-    await this.tenantPrisma.client.patient.update({
-      where: { id: dto.patientId },
-      data: {
-        visitCount: { increment: 1 },
-        totalSpent: { increment: total },
-      },
-    });
+      await tx.patient.update({
+        where: { id: dto.patientId },
+        data: { visitCount: { increment: 1 }, totalSpent: { increment: total } },
+      });
 
-    return sale;
+      return sale;
+    }, TX_OPTIONS);
   }
 
+  /**
+   * Cambia el estado de la venta. Al cancelar/reembolsar una venta pending o completed,
+   * repone el stock en la misma transacción. El cambio de estado es condicional
+   * (`updateMany` con el estado previo en el where): dos cancelaciones simultáneas
+   * no pueden reponer el stock dos veces.
+   */
   async updateStatus(id: string, status: SaleStatus, performedById: string, reason?: string) {
-    const sale = await this.findOne(id);
+    return this.tenantPrisma.client.$transaction(async (tx) => {
+      const sale = await tx.sale.findFirst({ where: { id }, include: { items: true } });
+      if (!sale) throw new NotFoundException(`Venta ${id} no encontrada`);
 
-    const updated = await this.tenantPrisma.client.sale.update({
-      where: { id },
-      data: {
+      const data = {
         status,
         cancellationReason: reason,
         completedAt: status === 'completed' ? new Date() : undefined,
         cancelledAt: status === 'cancelled' ? new Date() : undefined,
         refundedAt: status === 'refunded' ? new Date() : undefined,
-      },
-      include: SALE_INCLUDE,
-    });
+      };
 
-    // Revertir stock al cancelar o reembolsar (solo si venía de pending o completed)
-    if (
-      (status === 'cancelled' || status === 'refunded') &&
-      (sale.status === 'pending' || sale.status === 'completed')
-    ) {
-      const saleWithItems = await this.tenantPrisma.client.sale.findFirst({
-        where: { id },
-        include: { items: true },
-      });
+      const reverts =
+        (status === 'cancelled' || status === 'refunded') &&
+        (sale.status === 'pending' || sale.status === 'completed');
 
-      await Promise.all(
-        (saleWithItems?.items ?? []).map(async (item) => {
-          const product = await this.tenantPrisma.client.product.findFirst({ where: { id: item.productId } });
-          if (!product || product.category === LENS_OPTIONS_CATEGORY) return;
-          const newStock = product.stock + item.quantity;
-          const productStatus =
-            newStock === 0 ? 'out_of_stock'
-            : newStock <= product.minStock ? 'low_stock'
-            : 'in_stock';
-          await this.tenantPrisma.client.product.update({
-            where: { id: item.productId },
-            data: { stock: newStock, status: productStatus },
+      if (reverts) {
+        const { count } = await tx.sale.updateMany({
+          where: { id, status: { in: ['pending', 'completed'] } },
+          data,
+        });
+        if (count === 0) throw new ConflictException('La venta ya cambió de estado; recarga e intenta de nuevo');
+
+        const products = await tx.product.findMany({
+          where: { id: { in: sale.items.map((i) => i.productId) } },
+        });
+        for (const [productId, quantity] of this.quantitiesByProduct(sale.items, products)) {
+          await this.moveStock(tx, productId, quantity, {
+            performedById,
+            type: 'in',
+            reason: status === 'cancelled' ? 'Cancelación de venta' : 'Reembolso de venta',
+            reference: sale.saleNumber,
           });
-          await this.tenantPrisma.client.stockMovement.create({
-            data: {
-              productId: item.productId,
-              performedById,
-              type: 'in',
-              quantity: item.quantity,
-              previousStock: product.stock,
-              newStock,
-              reason: status === 'cancelled' ? 'Cancelación de venta' : 'Reembolso de venta',
-              reference: sale.saleNumber,
-              date: new Date(),
-            },
-          });
-        }),
-      );
+        }
 
-      // Revertir visitCount y totalSpent del paciente
-      await this.tenantPrisma.client.patient.update({
-        where: { id: sale.patientId },
-        data: {
-          visitCount: { decrement: 1 },
-          totalSpent: { decrement: Number(sale.total) },
-        },
-      });
+        await tx.patient.update({
+          where: { id: sale.patientId },
+          data: { visitCount: { decrement: 1 }, totalSpent: { decrement: Number(sale.total) } },
+        });
+      } else {
+        await tx.sale.update({ where: { id }, data });
+      }
+
+      return tx.sale.findFirst({ where: { id }, include: SALE_INCLUDE });
+    }, TX_OPTIONS);
+  }
+
+  /** Suma cantidades por producto, ignorando los que no llevan stock (lentes y materiales). */
+  private quantitiesByProduct(items: { productId: string; quantity: number }[], products: Product[]) {
+    const stocked = new Set(products.filter((p) => p.category !== LENS_OPTIONS_CATEGORY).map((p) => p.id));
+    const totals = new Map<string, number>();
+    for (const item of items) {
+      if (stocked.has(item.productId)) totals.set(item.productId, (totals.get(item.productId) ?? 0) + item.quantity);
     }
+    return totals;
+  }
 
-    return updated;
+  /**
+   * Mueve stock de forma atómica (delta negativo = salida) y registra el movimiento.
+   * Igual que antes, el stock nunca queda negativo: se vende aunque no esté registrado.
+   */
+  private async moveStock(
+    tx: Prisma.TransactionClient,
+    productId: string,
+    delta: number,
+    movement: { performedById: string; type: 'in' | 'out'; reason: string; reference: string },
+  ) {
+    const after = await tx.product.update({
+      where: { id: productId },
+      data: { stock: { increment: delta } },
+    });
+    const previousStock = after.stock - delta;
+    const newStock = Math.max(0, after.stock);
+    await tx.product.update({
+      where: { id: productId },
+      data: { stock: newStock, status: stockStatus(newStock, after.minStock) },
+    });
+    await tx.stockMovement.create({
+      data: {
+        productId,
+        performedById: movement.performedById,
+        type: movement.type,
+        quantity: Math.abs(delta),
+        previousStock: Math.max(0, previousStock),
+        newStock,
+        reason: movement.reason,
+        reference: movement.reference,
+        date: new Date(),
+      },
+    });
   }
 
   async getSummary(from: string, to: string) {

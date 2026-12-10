@@ -1,14 +1,28 @@
 import { PrismaClient } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import { forCreate } from '../src/tenant/tenant-nested-writes';
 
-// El seed usa DIRECT_URL para evitar limitaciones de PgBouncer
+const DEFAULT_TENANT_ID = '00000000-0000-4000-a000-000000000001';
+
+// El seed usa DIRECT_URL para evitar limitaciones de PgBouncer.
+// tenant_id ya no tiene DEFAULT en la base (migración 020): se inyecta en cada creación,
+// incluidas las anidadas, con el mismo helper que usa TenantPrismaService.
 const prisma = new PrismaClient({
   datasources: {
     db: { url: process.env.DIRECT_URL ?? process.env.DATABASE_URL },
   },
+}).$extends({
+  query: {
+    $allModels: {
+      async create({ model, args, query }) {
+        return query({ ...args, data: forCreate(model, args.data, DEFAULT_TENANT_ID) } as typeof args);
+      },
+      async upsert({ model, args, query }) {
+        return query({ ...args, create: forCreate(model, args.create, DEFAULT_TENANT_ID) } as typeof args);
+      },
+    },
+  },
 });
-
-const DEFAULT_TENANT_ID = '00000000-0000-4000-a000-000000000001';
 
 async function main() {
   console.log('🌱 Seeding database...');
